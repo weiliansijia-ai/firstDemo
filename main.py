@@ -260,13 +260,48 @@ class FinalCrackAnalyzer:
         except: return None
 
     def _calculate_z2_parameter(self, x_data, y_data):
-        """计算Z2参数"""
-        if len(x_data) < 2: return 0
-        slopes = []
-        for i in range(len(x_data) - 1):
-            dx, dy = x_data[i+1] - x_data[i], y_data[i+1] - y_data[i]
-            if abs(dx) > 1e-9: slopes.append((dy / dx) ** 2)
-        return np.sqrt(np.mean(slopes)) if slopes else 0
+        """
+        计算Z2参数（已进行物理尺度校正）- 借鉴自 simplified_complex_crack_analyzer.py
+        Z₂ = sqrt( (1/L) * integral( (dy/dx)² dx ) )
+        """
+        try:
+            if len(x_data) < 2:
+                return 0
+
+            # 注意：此处的 x_data, y_data 已经是物理单位 (mm)
+            # L 也是物理单位 (mm)
+
+            # 离散积分项的累加和: sum( (dy/dx)² * dx )
+            integral_sum = 0.0
+            
+            # 遍历所有数据点段
+            for i in range(len(x_data) - 1):
+                dx_mm = x_data[i+1] - x_data[i]
+                dy_mm = y_data[i+1] - y_data[i]
+
+                if abs(dx_mm) > 1e-9:
+                    # 斜率是无量纲的
+                    physical_slope = dy_mm / dx_mm
+                    
+                    # 累加积分项 (slope^2 * dx)
+                    integral_sum += (physical_slope ** 2) * dx_mm
+
+            # 根据赛题定义，L为钻孔周长
+            L = self.bore_circumference
+            if L == 0:
+                return 0
+            
+            # 计算 Z₂^2 = (1/L) * integral(...)
+            z2_squared = integral_sum / L
+            
+            # Z₂ 是 Z₂^2 的平方根
+            z2 = np.sqrt(z2_squared)
+
+            return z2
+
+        except Exception as e:
+            print(f"Z2参数计算失败: {e}")
+            return 0
 
     def _calculate_jrc_from_coords(self, x_data, y_data, n_points=None):
         """从坐标计算JRC (可带采样)"""
@@ -279,7 +314,10 @@ class FinalCrackAnalyzer:
                 y_sampled = f(x_sampled)
                 x_proc, y_proc = x_sampled, y_sampled
             else: # 使用原始点
-                x_proc, y_proc = x_data, y_data
+                # 修正：在使用原始点前，必须按x坐标排序，以确保Z2积分计算的正确性
+                sort_indices = np.argsort(x_data)
+                x_proc = x_data[sort_indices]
+                y_proc = y_data[sort_indices]
 
             z2 = self._calculate_z2_parameter(x_proc, y_proc)
             if z2 > 0:

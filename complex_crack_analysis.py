@@ -36,6 +36,7 @@ class ComplexCrackAnalyzer:
         self.output_dir = output_dir
         self.bore_diameter = 30  # mm
         self.bore_circumference = np.pi * self.bore_diameter  # 钻孔周长
+        self.depth_per_image = 500 # mm
         self.results = []
         
     def load_image(self, image_path):
@@ -451,32 +452,57 @@ class ComplexCrackAnalyzer:
         else:
             return x_sorted, y_sorted
     
-    def calculate_Z2(self, x_coords, y_coords):
-        """计算Z2参数"""
-        
-        if len(x_coords) < 2:
+    def calculate_Z2(self, x_data, y_data, image_shape):
+        """
+        计算Z2参数（已进行物理尺度校正）.
+        Z₂ = sqrt( (1/L) * integral( (dy/dx)² dx ) )
+        """
+        try:
+            if len(x_data) < 2:
+                return 0
+
+            height, width = image_shape
+            scale_y = height / self.depth_per_image
+            scale_x = width / self.bore_circumference
+
+            if scale_y == 0 or scale_x == 0:
+                return 0
+
+            # 离散积分项的累加和: sum( (dy/dx)² * dx )
+            integral_sum = 0.0
+            
+            # 遍历所有数据点段
+            for i in range(len(x_data) - 1):
+                dx_px = x_data[i+1] - x_data[i]
+                dy_px = y_data[i+1] - y_data[i]
+
+                if abs(dx_px) > 1e-9:
+                    # 将像素单位转换为物理单位 (mm)
+                    dx_mm = dx_px / scale_x
+                    dy_mm = dy_px / scale_y
+                    
+                    # 计算真实斜率 (dimensionless)
+                    physical_slope = dy_mm / dx_mm
+                    
+                    # 累加积分项 (slope^2 * dx)
+                    integral_sum += (physical_slope ** 2) * dx_mm
+
+            # 根据赛题定义，L为钻孔周长
+            L = self.bore_circumference
+            if L == 0:
+                return 0
+            
+            # 计算 Z₂^2 = (1/L) * integral(...)
+            z2_squared = integral_sum / L
+            
+            # Z₂ 是 Z₂^2 的平方根
+            z2 = np.sqrt(z2_squared)
+
+            return z2
+
+        except Exception as e:
+            print(f"Z2参数计算失败: {e}")
             return 0
-        
-        # 计算相邻点的斜率平方和
-        slopes_squared = []
-        for i in range(len(x_coords) - 1):
-            dx = x_coords[i+1] - x_coords[i]
-            dy = y_coords[i+1] - y_coords[i]
-            if dx != 0:
-                slope = dy / dx
-                slopes_squared.append(slope**2)
-        
-        if len(slopes_squared) == 0:
-            return 0
-        
-        # 计算Z2
-        L = np.max(x_coords) - np.min(x_coords)  # 钻孔周长的投影长度
-        if L == 0:
-            return 0
-        
-        Z2 = np.sqrt(np.mean(slopes_squared))
-        
-        return Z2
     
     def calculate_JRC(self, Z2):
         """计算JRC值"""
@@ -492,7 +518,7 @@ class ComplexCrackAnalyzer:
         
         return JRC
     
-    def analyze_sampling_methods(self, contour):
+    def analyze_sampling_methods(self, contour, image_shape):
         """分析不同采样方法对JRC计算的影响"""
         
         sampling_methods = ['uniform', 'adaptive', 'curvature_based']
@@ -505,7 +531,7 @@ class ComplexCrackAnalyzer:
             for N in N_values:
                 try:
                     x_coords, y_coords = self.extract_contour_coordinates(contour, method, N)
-                    Z2 = self.calculate_Z2(x_coords, y_coords)
+                    Z2 = self.calculate_Z2(x_coords, y_coords, image_shape)
                     JRC = self.calculate_JRC(Z2)
                     results[method][N] = {'Z2': Z2, 'JRC': JRC, 'n_points': len(x_coords)}
                 except:
@@ -574,15 +600,20 @@ class ComplexCrackAnalyzer:
             sin_analysis = self.fit_sinusoidal_parameters(contour)
             area = self.calculate_crack_area(contour)
             x_coords, y_coords = self.extract_contour_coordinates(contour)
-            Z2 = self.calculate_Z2(x_coords, y_coords)
+            
+            Z2 = self.calculate_Z2(x_coords, y_coords, (h, w))
             JRC = self.calculate_JRC(Z2)
+
+            # 修正: 调用并存储采样方法分析的结果
+            sampling_analysis = self.analyze_sampling_methods(contour, (h, w))
 
             popt = sin_analysis['popt'] if sin_analysis else None
 
             all_crack_results.append({
                 'crack_id': i + 1, 'contour': contour, 
                 'sinusoidal_params': popt,
-                'sinusoidal_analysis': sin_analysis, # 存储完整分析结果用于排序
+                'sinusoidal_analysis': sin_analysis,
+                'sampling_analysis': sampling_analysis, # 新增此键
                 'area': area, 'Z2': Z2, 'JRC': JRC, 
                 'default_coordinates': (x_coords, y_coords)
             })
@@ -785,62 +816,118 @@ class ComplexCrackAnalyzer:
         
         print("=== 分析完成 ===")
         return all_results
-    
+
     def save_summary_results(self, all_results):
-        """保存汇总结果"""
+        """保存汇总结果，并额外生成无JRC上限的对照表"""
         
-        # 创建汇总表格
-        summary_data = []
-        
+        summary_data_clipped = []
+        summary_data_unclipped = []
+
         for result in all_results:
             image_name = result['image_name']
+            h, w = result['image_shape']
+            px_to_mm_x = self.bore_circumference / w
+            px_to_mm_y = self.depth_per_image / h
             crack_results = result['crack_results']
             
             for crack_result in crack_results:
-                sin_params = crack_result['sinusoidal_params']
+                sin_params_px = crack_result['sinusoidal_params']
                 
-                if sin_params is not None:
-                    R, P, beta, C = sin_params
+                if sin_params_px is not None:
+                    R_px, P_px, beta, C_px = sin_params_px
+                    R_mm = R_px * px_to_mm_y
+                    P_mm = P_px * px_to_mm_x
+                    C_mm = C_px * px_to_mm_y
                 else:
-                    R, P, beta, C = 0, 0, 0, 0
+                    R_mm, P_mm, beta, C_mm = 0, 0, 0, 0
                 
-                summary_data.append({
+                area_px = crack_result["area"]
+                area_mm2 = area_px * px_to_mm_x * px_to_mm_y
+
+                # 添加到标准表
+                summary_data_clipped.append({
                     '图像编号': image_name.replace('.jpg', ''),
                     '裂隙编号': crack_result['crack_id'],
-                    '振幅R(mm)': f'{R:.2f}',
-                    '周期P(mm)': f'{P:.2f}',
+                    '振幅R(mm)': f'{R_mm:.2f}',
+                    '周期P(mm)': f'{P_mm:.2f}',
                     '相位β(rad)': f'{beta:.3f}',
-                    '中心线位置C(mm)': f'{C:.2f}',
+                    '中心线位置C(mm)': f'{C_mm:.2f}',
                     'JRC值': f'{crack_result["JRC"]:.2f}',
                     'Z2参数': f'{crack_result["Z2"]:.4f}',
-                    '裂隙面积(像素²)': f'{crack_result["area"]:.1f}'
+                    '裂隙面积(mm²)': f'{area_mm2:.1f}'
                 })
+
+                # 计算不封顶的JRC值，并添加到对照表
+                z2_val = crack_result.get('Z2', 0)
+                if z2_val > 0:
+                    jrc_unclipped = 51.85 * (z2_val ** 0.6) - 10.37
+                else:
+                    jrc_unclipped = 0
+
+                summary_data_unclipped.append({
+                    '图像编号': image_name.replace('.jpg', ''),
+                    '裂隙编号': crack_result['crack_id'],
+                    '振幅R(mm)': f'{R_mm:.2f}',
+                    '周期P(mm)': f'{P_mm:.2f}',
+                    '相位β(rad)': f'{beta:.3f}',
+                    '中心线位置C(mm)': f'{C_mm:.2f}',
+                    'JRC值(无上限)': f'{jrc_unclipped:.2f}',
+                    'Z2参数': f'{crack_result["Z2"]:.4f}',
+                    '裂隙面积(mm²)': f'{area_mm2:.1f}'
+                })
+
+        # 保存标准CSV
+        df_clipped = pd.DataFrame(summary_data_clipped)
+        csv_path_clipped = os.path.join(self.output_dir, "problem3_complex_crack_analysis_results.csv")
+        df_clipped.to_csv(csv_path_clipped, index=False, encoding='utf-8-sig')
+        print(f"标准汇总结果已保存: {csv_path_clipped}")
+
+        # 保存无上限JRC对照表CSV
+        df_unclipped = pd.DataFrame(summary_data_unclipped)
+        csv_path_unclipped = os.path.join(self.output_dir, "problem3_complex_crack_analysis_results_unclipped.csv")
+        df_unclipped.to_csv(csv_path_unclipped, index=False, encoding='utf-8-sig')
+        print(f"无上限JRC对照表已保存: {csv_path_unclipped}")
         
-        # 保存为CSV
-        df = pd.DataFrame(summary_data)
-        csv_path = os.path.join(self.output_dir, "problem3_complex_crack_analysis_results.csv")
-        df.to_csv(csv_path, index=False, encoding='utf-8-sig')
-        
-        # 创建汇总可视化
+        # 创建汇总可视化 (此图仍基于标准的、0-20范围内的JRC值)
         self.create_summary_visualization(all_results)
-        
-        print(f"汇总结果已保存: {csv_path}")
-    
+
     def create_summary_visualization(self, all_results):
         """创建汇总可视化"""
         
+        if not all_results:
+            print("无有效数据用于汇总可视化")
+            return
+
         # 收集所有数据
-        all_jrc = []
+        all_jrc_clipped = []
+        all_jrc_unclipped = []
         all_z2 = []
-        all_areas = []
+        all_areas_mm2 = []
+
+        # 从第一个结果中获取图像尺寸和缩放比例 (假设所有图像尺寸相同)
+        h, w = all_results[0]['image_shape']
+        px_to_mm_x = self.bore_circumference / w
+        px_to_mm_y = self.depth_per_image / h
         
         for result in all_results:
             for crack_result in result['crack_results']:
-                all_jrc.append(crack_result['JRC'])
+                # 1. 添加标准的、0-20范围内的JRC
+                all_jrc_clipped.append(crack_result['JRC'])
+                
+                # 2. 计算并添加无上限的JRC
+                z2_val = crack_result.get('Z2', 0)
+                if z2_val > 0:
+                    jrc_unclipped = 51.85 * (z2_val ** 0.6) - 10.37
+                else:
+                    jrc_unclipped = 0
+                all_jrc_unclipped.append(jrc_unclipped)
+
+                # 3. 添加其他参数
                 all_z2.append(crack_result['Z2'])
-                all_areas.append(crack_result['area'])
+                area_px = crack_result["area"]
+                all_areas_mm2.append(area_px * px_to_mm_x * px_to_mm_y)
         
-        if len(all_jrc) == 0:
+        if len(all_jrc_clipped) == 0:
             print("无有效数据用于汇总可视化")
             return
         
@@ -848,12 +935,12 @@ class ComplexCrackAnalyzer:
         fig, axes = plt.subplots(2, 2, figsize=(16, 12))
         fig.suptitle('复杂裂隙JRC粗糙度分析汇总', fontsize=16, fontweight='bold')
         
-        # JRC分布直方图
-        axes[0, 0].hist(all_jrc, bins=15, alpha=0.7, color='skyblue', edgecolor='black')
-        axes[0, 0].set_title(f'JRC值分布 (平均值: {np.mean(all_jrc):.2f})', fontsize=14)
-        axes[0, 0].set_xlabel('JRC值')
+        # JRC分布直方图 (使用无上限值)
+        axes[0, 0].hist(all_jrc_unclipped, bins=15, alpha=0.7, color='skyblue', edgecolor='black')
+        axes[0, 0].set_title(f'JRC值分布 (无上限, 平均值: {np.mean(all_jrc_unclipped):.2f})', fontsize=14)
+        axes[0, 0].set_xlabel('JRC值 (无上限)')
         axes[0, 0].set_ylabel('频数')
-        axes[0, 0].axvline(x=np.mean(all_jrc), color='red', linestyle='--', label='平均值')
+        axes[0, 0].axvline(x=np.mean(all_jrc_unclipped), color='red', linestyle='--', label='平均值')
         axes[0, 0].legend()
         axes[0, 0].grid(True, alpha=0.3)
         
@@ -864,32 +951,32 @@ class ComplexCrackAnalyzer:
         axes[0, 1].set_ylabel('频数')
         axes[0, 1].grid(True, alpha=0.3)
         
-        # JRC与面积的关系
-        axes[1, 0].scatter(all_areas, all_jrc, alpha=0.6, s=50, color='green')
-        axes[1, 0].set_title('JRC值与裂隙面积的关系', fontsize=14)
-        axes[1, 0].set_xlabel('裂隙面积 (像素²)')
-        axes[1, 0].set_ylabel('JRC值')
+        # JRC与面积的关系 (使用无上限JRC 和 mm²面积)
+        axes[1, 0].scatter(all_areas_mm2, all_jrc_unclipped, alpha=0.6, s=50, color='green')
+        axes[1, 0].set_title('JRC值(无上限)与裂隙面积的关系', fontsize=14)
+        axes[1, 0].set_xlabel('裂隙面积 (mm²)')
+        axes[1, 0].set_ylabel('JRC值 (无上限)')
         axes[1, 0].grid(True, alpha=0.3)
         
         # 计算相关性
-        if len(all_areas) > 1 and np.std(all_areas) > 0:
-            correlation = np.corrcoef(all_areas, all_jrc)[0, 1]
+        if len(all_areas_mm2) > 1 and np.std(all_areas_mm2) > 0:
+            correlation = np.corrcoef(all_areas_mm2, all_jrc_unclipped)[0, 1]
             axes[1, 0].text(0.05, 0.95, f'相关系数: {correlation:.3f}', 
                            transform=axes[1, 0].transAxes, fontsize=12,
                            bbox=dict(boxstyle="round,pad=0.3", facecolor="yellow", alpha=0.5))
         
-        # JRC标准分类对比
+        # JRC标准分类对比 (使用0-20范围内的标准值)
         jrc_ranges = ['0-2', '2-4', '4-6', '6-8', '8-10', '10-12', '12-14', '14-16', '16-18', '18-20']
         jrc_counts = []
         
         for i in range(10):
             lower = i * 2
             upper = (i + 1) * 2
-            count = np.sum((np.array(all_jrc) >= lower) & (np.array(all_jrc) < upper))
+            count = np.sum((np.array(all_jrc_clipped) >= lower) & (np.array(all_jrc_clipped) < upper))
             jrc_counts.append(count)
         
         bars = axes[1, 1].bar(range(len(jrc_ranges)), jrc_counts, alpha=0.7, color='gold', edgecolor='black')
-        axes[1, 1].set_title('JRC标准分类统计', fontsize=14)
+        axes[1, 1].set_title('JRC标准分类统计 (0-20范围)', fontsize=14)
         axes[1, 1].set_xlabel('JRC范围')
         axes[1, 1].set_ylabel('裂隙数量')
         axes[1, 1].set_xticks(range(len(jrc_ranges)))
